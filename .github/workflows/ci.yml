@@ -1,0 +1,112 @@
+name: CI
+
+# Every push and every pull request, as in Halyard Fleet: a development branch
+# too, not only main.
+on:
+  push:
+    branches: [main, "dev/**"]
+  pull_request:
+
+# Cancel a superseded run rather than paying for both.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # The version the images are built with; see the Dockerfile.
+          go-version: "1.26"
+
+      - name: Format, vet, test
+        run: make check
+
+  # Installs Beacon on the runner the way docs/install.md says, and looks at
+  # what it does there. The tests cannot say whether the filter can open a
+  # real Docker socket as it is confined, or whether the images build.
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write beacon.yaml
+        run: |
+          sudo mkdir -p /etc/halyard-beacon
+          printf 'server: ci-runner\nenvironment: test\n' | sudo tee /etc/halyard-beacon/beacon.yaml
+
+      - name: Build the images and start Beacon
+        run: make up
+
+      - name: Deploy something for Beacon to see
+        # With a secret in its environment and a token in its source label,
+        # neither of which may reach a record.
+        run: |
+          # After Beacon's first look: what is there before it is not a
+          # deployment Beacon saw.
+          for attempt in $(seq 1 30); do
+            docker compose -f deploy/compose.yaml logs beacon 2>&1 | grep -q ' running: ' && break
+            sleep 1
+          done
+          docker compose -f deploy/compose.yaml logs beacon 2>&1 | grep ' running: '
+          docker run -d --name probe \
+            --label com.docker.compose.project=probe \
+            --label com.docker.compose.service=web \
+            --label org.opencontainers.image.revision=3f2a9c1d7b6e4a50819c2d3e4f5a6b7c8d9e0f12 \
+            --label org.opencontainers.image.source=https://user:label-secret@example.com/probe/web.git \
+            --env PROBE_SECRET=environment-secret \
+            alpine:3 sleep 600
+
+      - name: Both containers report healthy
+        run: |
+          for container in filter beacon; do
+            id=$(docker compose -f deploy/compose.yaml ps -q "$container")
+            for attempt in $(seq 1 40); do
+              health=$(docker inspect --format '{{.State.Health.Status}}' "$id")
+              [ "$health" = healthy ] && break
+              sleep 5
+            done
+            echo "$container: $health"
+            [ "$health" = healthy ]
+          done
+
+      - name: Both containers are confined as the install guide says
+        run: |
+          for container in filter beacon; do
+            id=$(docker compose -f deploy/compose.yaml ps -q "$container")
+            got=$(docker inspect --format '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Privileged}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}' "$id")
+            echo "$container: $got"
+            [ "$got" = "none true false [ALL] [no-new-privileges:true]" ]
+          done
+          beacon=$(docker compose -f deploy/compose.yaml ps -q beacon)
+          [ "$(docker inspect --format '{{.Config.User}}' "$beacon")" = "65532:65532" ]
+          if docker inspect --format '{{range .Mounts}}{{.Source}} {{end}}' "$beacon" | grep -q docker.sock; then
+            echo "Beacon's container was given the Docker socket"; exit 1
+          fi
+
+      - name: doctor finds no problem
+        run: make doctor
+
+      - name: The deployment is recorded, and no secret with it
+        run: |
+          docker compose -f deploy/compose.yaml cp beacon:/var/lib/halyard-beacon/outbox ./outbox
+          cat outbox/*.ndjson
+          grep -h '"kind":"deployed"' outbox/*.ndjson | grep '"service":"probe/web"' | grep -q '"source":"https://example.com/probe/web.git"'
+          if grep -r -e environment-secret -e label-secret outbox; then
+            echo "a secret reached Beacon's records"; exit 1
+          fi
+
+      - name: What the containers said
+        if: always()
+        run: docker compose -f deploy/compose.yaml logs
