@@ -30,4 +30,4 @@ down:
 	$(COMPOSE) down
 
 doctor:
-	$(COMPOSE) exec beacon /usr/local/bin/halyard-beacon doctor
+	$(COMPOSE) exec -T beacon /usr/local/bin/halyard-beacon doctor
