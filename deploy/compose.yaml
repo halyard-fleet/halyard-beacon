@@ -1,0 +1,78 @@
+# Halyard Beacon on one server: two containers.
+#
+#   filter   holds the Docker socket, and has no network
+#   beacon   has no Docker socket, and sees the server through the filter
+#
+# The server needs one file, /etc/halyard-beacon/beacon.yaml. Then, from a
+# checkout of this repository:
+#
+#   make up
+#
+# docs/install.md says what each setting below is for.
+
+name: halyard-beacon
+
+x-confined: &confined
+  restart: unless-stopped
+  # Neither container has a network. This version of Beacon keeps its records
+  # on the server and sends nothing.
+  network_mode: none
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 64
+  mem_limit: 128m
+  cpus: 0.5
+  logging:
+    driver: json-file
+    options: {max-size: 5m, max-file: "3"}
+
+services:
+  filter:
+    <<: *confined
+    build:
+      context: ..
+      target: filter
+      args:
+        REVISION: ${BEACON_REVISION:-}
+    image: halyard-beacon-filter:local
+    # The Docker socket belongs to root, and which group may also use it
+    # differs from server to server. So the filter is root inside its
+    # container, with every capability taken away: it can open what root owns
+    # and can do nothing else root can.
+    user: "0:0"
+    volumes:
+      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
+      - ${BEACON_CONFIG:-/etc/halyard-beacon/beacon.yaml}:/etc/halyard-beacon/beacon.yaml:ro
+      - socket:/run/halyard-beacon
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/halyard-beacon-filter", "--check"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+
+  beacon:
+    <<: *confined
+    build:
+      context: ..
+      target: beacon
+      args:
+        REVISION: ${BEACON_REVISION:-}
+    image: halyard-beacon:local
+    user: "65532:65532"
+    depends_on: [filter]
+    volumes:
+      - ${BEACON_CONFIG:-/etc/halyard-beacon/beacon.yaml}:/etc/halyard-beacon/beacon.yaml:ro
+      - socket:/run/halyard-beacon:ro
+      - data:/var/lib/halyard-beacon
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/halyard-beacon", "health"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  # Where the filter listens. The two containers share it and nothing else.
+  socket:
+  # Beacon's records, what it knows of the server, and its own id.
+  data:

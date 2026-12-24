@@ -1,0 +1,5 @@
+# Only what the build compiles is given to it.
+*
+!go.mod
+!cmd
+!internal

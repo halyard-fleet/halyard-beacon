@@ -1,0 +1,17 @@
+# Halyard Beacon reads this file as /etc/halyard-beacon/beacon.yaml, or from
+# wherever --config says. The two settings below are all it needs.
+
+# The machine Beacon stands on.
+server: acme-prod-1
+
+# What the machine is for: prod, staging, dev.
+environment: prod
+
+# How often Beacon says what is running, changed or not. 5m unless set.
+# report_every: 5m
+
+# The label a service may carry to say which service it is, whatever it is
+# called: a UUID of its own, set under the service's "labels:" in the Compose
+# file. A service that has one keeps its history when it is renamed.
+# service.id unless set.
+# service_id_label: service.id
