@@ -33,13 +33,21 @@ jobs:
 
   # Installs Beacon on the runner the way docs/install.md says, and looks at
   # what it does there. The tests cannot say whether the filter can open a
-  # real Docker socket as it is confined, or whether the images build.
+  # real Docker socket as it is confined, whether the images build, or
+  # whether a record gets from the container without a network to a receiver
+  # behind TLS.
   install:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v4
+
+      # Not for Beacon, which is built in its images: for the stand-in for
+      # Cloud that the records are sent to further down.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
 
       - name: Write beacon.yaml
         run: |
@@ -68,9 +76,9 @@ jobs:
             --env PROBE_SECRET=environment-secret \
             alpine:3 sleep 600
 
-      - name: Both containers report healthy
+      - name: The three containers report healthy
         run: |
-          for container in filter beacon; do
+          for container in filter beacon out; do
             id=$(docker compose -f deploy/compose.yaml ps -q "$container")
             for attempt in $(seq 1 40); do
               health=$(docker inspect --format '{{.State.Health.Status}}' "$id")
@@ -81,22 +89,39 @@ jobs:
             [ "$health" = healthy ]
           done
 
-      - name: Both containers are confined as the install guide says
+      - name: The containers are confined as the install guide says
         run: |
-          for container in filter beacon; do
+          given() {
+            docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$1" | sort | xargs
+          }
+          for container in filter beacon out; do
             id=$(docker compose -f deploy/compose.yaml ps -q "$container")
-            got=$(docker inspect --format '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Privileged}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}' "$id")
-            echo "$container: $got"
-            [ "$got" = "none true false [ALL] [no-new-privileges:true]" ]
+            got=$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Privileged}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}' "$id")
+            echo "$container: $got; network: $(docker inspect --format '{{.HostConfig.NetworkMode}}' "$id"); given: $(given "$id")"
+            [ "$got" = "true false [ALL] [no-new-privileges:true]" ]
           done
+          # No piece holds two things. What holds the Docker socket has no
+          # network, and neither has what holds the records and the token.
+          filter=$(docker compose -f deploy/compose.yaml ps -q filter)
+          [ "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$filter")" = none ]
+          [ "$(given "$filter")" = "/etc/halyard-beacon/beacon.yaml /run/halyard-beacon /var/run/docker.sock" ]
           beacon=$(docker compose -f deploy/compose.yaml ps -q beacon)
+          [ "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$beacon")" = none ]
           [ "$(docker inspect --format '{{.Config.User}}' "$beacon")" = "65532:65532" ]
-          if docker inspect --format '{{range .Mounts}}{{.Source}} {{end}}' "$beacon" | grep -q docker.sock; then
-            echo "Beacon's container was given the Docker socket"; exit 1
-          fi
+          [ "$(given "$beacon")" = "/etc/halyard-beacon/beacon.yaml /etc/halyard-beacon/cloud /run/halyard-beacon /run/halyard-beacon-out /var/lib/halyard-beacon" ]
+          # What has the network has neither: no Docker socket, no records, no
+          # token.
+          out=$(docker compose -f deploy/compose.yaml ps -q out)
+          [ "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$out")" = halyard-beacon_out ]
+          [ "$(docker inspect --format '{{.Config.User}}' "$out")" = "65532:65532" ]
+          [ "$(given "$out")" = "/etc/halyard-beacon/beacon.yaml /etc/halyard-beacon/out /run/halyard-beacon-out" ]
 
-      - name: doctor finds no problem
-        run: make doctor
+      - name: doctor finds no problem, and says that nothing is sent
+        run: |
+          make doctor > doctor.txt || { cat doctor.txt; exit 1; }
+          cat doctor.txt
+          grep -q 'warn  Beacon is not sending: beacon.yaml names no Cloud' doctor.txt
+          grep -q 'ok    Beacon has no network of its own' doctor.txt
 
       - name: The deployment is recorded, and no secret with it
         run: |
@@ -107,6 +132,224 @@ jobs:
             echo "a secret reached Beacon's records"; exit 1
           fi
 
+      - name: What beacon.yaml leaves out is in no record
+        # The file is changed and both containers are started again, as
+        # docs/install.md says. Then a project that is left out is started,
+        # and beside it one that is not, to see that the second is recorded.
+        run: |
+          printf 'server: ci-runner\nenvironment: test\nreport_every: 10s\nleave_out:\n  - hidden\n  - nowhere\n' | sudo tee /etc/halyard-beacon/beacon.yaml
+          docker compose -f deploy/compose.yaml restart
+          records() {
+            rm -rf outbox
+            docker compose -f deploy/compose.yaml cp beacon:/var/lib/halyard-beacon/outbox ./outbox >copy.log 2>&1 || { cat copy.log >&2; return 1; }
+            cat outbox/*.ndjson
+          }
+          for attempt in $(seq 1 30); do
+            records | grep -q '"leaves_out":true' && break
+            sleep 1
+          done
+          records | grep -q '"leaves_out":true'
+
+          for project in hidden shown; do
+            docker run -d --name "$project-web" \
+              --label com.docker.compose.project="$project" \
+              --label com.docker.compose.service=web \
+              alpine:3 sleep 600
+          done
+          # Until a record of what is running lists the one that is shown. By
+          # then the other one has started, and has been in the container
+          # list Beacon read, so both ways of hearing of it have been tried.
+          for attempt in $(seq 1 40); do
+            records | grep '"kind":"running"' | grep -q '"service":"shown/web"' && break
+            sleep 1
+          done
+          records | grep '"kind":"running"' | grep '"service":"shown/web"' | grep -q '"leaves_out":true'
+          records | grep '"kind":"deployed"' | grep -q '"service":"shown/web"'
+
+          docker compose -f deploy/compose.yaml cp beacon:/var/lib/halyard-beacon/state.json ./state.json
+          if records | grep hidden || grep hidden state.json; then
+            echo "what beacon.yaml leaves out reached what Beacon keeps"; exit 1
+          fi
+
+          make doctor > doctor.txt || { cat doctor.txt; exit 1; }
+          cat doctor.txt
+          grep -q 'the filter keeps back what beacon.yaml names in leave_out: hidden, nowhere' doctor.txt
+          if grep -e hidden-web -e hidden/web doctor.txt; then
+            echo "what beacon.yaml leaves out reached the doctor"; exit 1
+          fi
+          # Only the filter can say that a name matches nothing.
+          docker compose -f deploy/compose.yaml logs filter 2>&1 | grep 'leave_out names "nowhere", and nothing on this server is called that now'
+
+      - name: Start a stand-in for Cloud
+        # On the way out's network and under a name, so that Beacon is set up
+        # as for any Cloud at an ordinary https address. It makes a token and
+        # the certificate of an authority of its own.
+        run: |
+          mkdir -p standin/work said
+          CGO_ENABLED=0 go build -o standin/standin ./internal/cloudtest/standin
+          docker run -d --name cloud --network halyard-beacon_out --network-alias cloud.test \
+            -v "$PWD/standin:/standin" alpine:3 /standin/standin --dir /standin/work --name cloud.test --identity ci-sender
+          for attempt in $(seq 1 30); do
+            [ -s standin/work/token ] && break
+            sleep 1
+          done
+          docker logs cloud
+          [ -s standin/work/token ]
+
+      - name: Beacon sends what it kept, oldest first, and then what comes
+        run: |
+          records() {
+            rm -rf outbox
+            docker compose -f deploy/compose.yaml cp beacon:/var/lib/halyard-beacon/outbox ./outbox >copy.log 2>&1 || { cat copy.log >&2; return 1; }
+            cat outbox/*.ndjson
+          }
+          # What an install does to start sending: the token in its file, the
+          # address in beacon.yaml, and the containers started again.
+          sudo install -d -m 0755 /etc/halyard-beacon/cloud
+          sudo install -m 0644 standin/work/ca.pem /etc/halyard-beacon/cloud/ca.pem
+          sudo install -o 65532 -g 65532 -m 0400 standin/work/token /etc/halyard-beacon/cloud/token
+          printf 'server: ci-runner\nenvironment: test\nreport_every: 10s\nleave_out:\n  - hidden\n  - nowhere\ncloud:\n  address: https://cloud.test\n  ca_file: /etc/halyard-beacon/cloud/ca.pem\n' | sudo tee /etc/halyard-beacon/beacon.yaml
+          waiting=$(records | wc -l)
+          echo "$waiting record(s) wait"
+          [ "$waiting" -gt 3 ]
+          docker compose -f deploy/compose.yaml restart
+
+          for attempt in $(seq 1 60); do
+            [ "$(wc -l < standin/work/received.ndjson)" -gt "$waiting" ] && break
+            sleep 1
+          done
+          cp standin/work/received.ndjson received.ndjson
+          echo "$(wc -l < received.ndjson) line(s) reached the stand-in"
+          [ "$(wc -l < received.ndjson)" -gt "$waiting" ]
+          # The same lines, in the order Beacon wrote them down.
+          records | head -n "$(wc -l < received.ndjson)" | cmp - received.ndjson
+          # Every one says which format it is in.
+          if grep -v '^{"v":1,"id":"' received.ndjson; then
+            echo "a line does not begin with its format"; exit 1
+          fi
+          grep '"kind":"running"' received.ndjson | tail -1 | grep -q '"report_every":10'
+          # What stays on the server stays there.
+          if grep -e hidden -e environment-secret -e label-secret received.ndjson; then
+            echo "something reached Cloud that was to stay on the server"; exit 1
+          fi
+
+          make wire > said/wire.txt || { cat said/wire.txt; exit 1; }
+          cat said/wire.txt
+          grep -q 'ok    Cloud accepts the token, and knows this sender as ci-sender' said/wire.txt
+          make doctor > said/doctor.txt || { cat said/doctor.txt; exit 1; }
+          cat said/doctor.txt
+          grep -q 'ok    Cloud kept what Beacon sent' said/doctor.txt
+          docker compose -f deploy/compose.yaml exec -T beacon /usr/local/bin/halyard-beacon health > said/health.txt
+          cat said/health.txt
+          grep -q 'Cloud kept what was sent' said/health.txt
+
+      - name: A token Cloud does not know is said, and stops nothing
+        run: |
+          # A new file moved into the old one's place, as a careful install
+          # replaces a file. No container is started again in this step.
+          replace() {
+            sudo install -o 65532 -g 65532 -m 0400 "$1" "/etc/halyard-beacon/cloud/$2.next"
+            sudo mv "/etc/halyard-beacon/cloud/$2.next" "/etc/halyard-beacon/cloud/$2"
+          }
+          printf 'ci-sender.STANDIN-SECRET-of-a-token-nobody-made\n' > other-token
+          replace other-token token
+
+          if make wire > said/wire-token.txt; then
+            cat said/wire-token.txt; echo "wire found no problem with a token Cloud does not know"; exit 1
+          fi
+          cat said/wire-token.txt
+          grep -q 'FAIL  the token: refused' said/wire-token.txt
+          # Beacon finds the same by itself, with its next record.
+          for attempt in $(seq 1 60); do
+            make doctor > said/doctor-token.txt 2>&1 || true
+            grep -q 'FAIL  sending does not work: the token: refused' said/doctor-token.txt && break
+            sleep 1
+          done
+          cat said/doctor-token.txt
+          grep -q 'FAIL  sending does not work: the token: refused' said/doctor-token.txt
+          # The health check says it and does not fail for it.
+          docker compose -f deploy/compose.yaml exec -T beacon /usr/local/bin/halyard-beacon health > said/health-token.txt
+          cat said/health-token.txt
+          grep -q 'sending does not work since .* (the token: refused)' said/health-token.txt
+
+          # The right token again. Beacon reads the file for every request,
+          # and what waited goes.
+          before=$(wc -l < standin/work/received.ndjson)
+          sudo cat standin/work/token > right-token
+          replace right-token token
+          rm right-token
+          for attempt in $(seq 1 60); do
+            [ "$(wc -l < standin/work/received.ndjson)" -gt "$before" ] && break
+            sleep 1
+          done
+          [ "$(wc -l < standin/work/received.ndjson)" -gt "$before" ]
+          make doctor > said/doctor-token-mended.txt || { cat said/doctor-token-mended.txt; exit 1; }
+          grep -q 'ok    Cloud kept what Beacon sent' said/doctor-token-mended.txt
+
+      - name: wire says at which step it stops
+        run: |
+          replace() {
+            sudo install -o 65532 -g 65532 -m 0400 "$1" "/etc/halyard-beacon/cloud/$2.next"
+            sudo mv "/etc/halyard-beacon/cloud/$2.next" "/etc/halyard-beacon/cloud/$2"
+          }
+          stops() {
+            if make wire > "said/wire-$1.txt"; then
+              cat "said/wire-$1.txt"; echo "wire found no problem"; exit 1
+            fi
+            cat "said/wire-$1.txt"
+            grep -q -- "$2" "said/wire-$1.txt"
+          }
+          # A certificate from another authority than the one Beacon was given.
+          replace standin/work/other-ca.pem ca.pem
+          stops certificate 'FAIL  the certificate: it is not from the authority Beacon was given (ca_file)'
+          replace standin/work/ca.pem ca.pem
+          make wire > said/wire-certificate-mended.txt || { cat said/wire-certificate-mended.txt; exit 1; }
+
+          # No way out.
+          docker compose -f deploy/compose.yaml stop out
+          stops out 'FAIL  the way out: nothing answers at /run/halyard-beacon-out/out.sock'
+          docker compose -f deploy/compose.yaml start out
+          for attempt in $(seq 1 30); do
+            make wire > said/wire-out-mended.txt 2>&1 && break
+            sleep 1
+          done
+          cat said/wire-out-mended.txt
+          grep -q 'Records can be sent.' said/wire-out-mended.txt
+
+          # Cloud out of reach. It is taken off the network and not stopped:
+          # a stand-in that starts again makes a new token and a new
+          # authority.
+          docker network disconnect halyard-beacon_out cloud
+          stops cloud 'FAIL  the way out: it refused: the name was not found'
+          docker network connect --alias cloud.test halyard-beacon_out cloud
+          for attempt in $(seq 1 30); do
+            make wire > said/wire-cloud-mended.txt 2>&1 && break
+            sleep 1
+          done
+          grep -q 'Records can be sent.' said/wire-cloud-mended.txt
+
+      - name: The token is in nothing Beacon says or keeps
+        # Everything the three containers wrote, everything doctor, wire and
+        # the health check said above, the whole of Beacon's data directory,
+        # and what Docker knows of the containers, their environment and
+        # their health checks' output included.
+        run: |
+          docker compose -f deploy/compose.yaml logs > said/logs.txt 2>&1
+          for container in filter beacon out; do
+            docker inspect "$(docker compose -f deploy/compose.yaml ps -q "$container")" > "said/inspect-$container.json"
+          done
+          docker compose -f deploy/compose.yaml cp beacon:/var/lib/halyard-beacon said/data
+          ls -R said
+          # The search finds the mark where it is, and the identity, which may
+          # be shown, where it looks.
+          sudo grep -q STANDIN-SECRET /etc/halyard-beacon/cloud/token
+          grep -rq ci-sender said
+          if grep -r STANDIN-SECRET said; then
+            echo "the token is in what Beacon says or keeps"; exit 1
+          fi
+
       - name: What the containers said
         if: always()
-        run: docker compose -f deploy/compose.yaml logs
+        run: |
+          docker compose -f deploy/compose.yaml logs
+          docker logs cloud || true

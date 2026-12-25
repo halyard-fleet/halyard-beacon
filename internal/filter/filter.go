@@ -20,6 +20,10 @@
 // service to say which service it is. It is set here and never by a caller,
 // who could otherwise ask for any label by naming it; and only a UUID passes.
 //
+// Whoever runs the filter can also have it keep whole Compose projects, or
+// single services, back by name. What is kept back is in neither answer, and
+// a caller cannot change which names those are.
+//
 // It is meant to be read in one sitting. Keep it that way.
 package filter
 
@@ -27,12 +31,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"halyard/beacon/internal/view"
 )
@@ -64,8 +70,17 @@ var (
 type Filter struct {
 	// IDLabel is the label a service's id is read from. Empty reads none.
 	IDLabel string
+	// LeaveOut names what is kept back. ReportOnly, when it is set, names what
+	// alone is shown, and everything else is kept back. A name is a Compose
+	// project, or one service of one as "project/service". At most one of the
+	// two is set; see leftOut.
+	LeaveOut, ReportOnly []string
+	// Log is told, once, which of those names nothing on the server goes by.
+	// It is the filter's own log and stays on the server. Nil is told nothing.
+	Log io.Writer
 
-	docker *http.Client
+	docker    *http.Client
+	unmatched sync.Once
 }
 
 // New returns a filter in front of the Docker socket at dockerSocket.
@@ -140,15 +155,72 @@ func (f *Filter) containers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "docker's container list could not be read", http.StatusBadGateway)
 		return
 	}
+	f.unmatched.Do(func() { f.sayUnmatched(listed) })
 	out := make([]view.Container, 0, len(listed))
 	for _, c := range listed {
+		if f.leftOut(c.Labels) {
+			continue
+		}
 		seen := container(c)
 		seen.SourceHeldCredentials = bare(seen.Labels)
 		seen.ServiceID, seen.ServiceIDRefused = f.serviceID(c.Labels)
 		out = append(out, seen)
 	}
+	// That something is kept back is said, and by a mark made from the names
+	// in beacon.yaml alone: it is the same whatever is on the server.
+	if mark := view.Mark(f.LeaveOut, f.ReportOnly); mark != "" {
+		w.Header().Set(view.HeaderLeavesOut, mark)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(out)
+}
+
+// leftOut reports whether a container with these labels is kept back. With
+// ReportOnly set that is every container it does not name, those Compose did
+// not start included; otherwise it is the containers LeaveOut names.
+func (f *Filter) leftOut(all map[string]string) bool {
+	if len(f.ReportOnly) > 0 {
+		return !named(f.ReportOnly, all)
+	}
+	return named(f.LeaveOut, all)
+}
+
+// named reports whether one of names is the Compose project these labels say
+// the container belongs to, or its service as "project/service". Names are
+// compared as they are written; there are no patterns.
+func named(names []string, all map[string]string) bool {
+	project, service := all[view.LabelComposeProject], all[view.LabelComposeService]
+	if project == "" {
+		return false
+	}
+	for _, name := range names {
+		if name == project || (service != "" && name == project+"/"+service) {
+			return true
+		}
+	}
+	return false
+}
+
+// sayUnmatched writes to the filter's log each name that nothing on the
+// server goes by. A misspelt name does nothing, and nothing else can say so:
+// Beacon is not told what the names keep from it.
+func (f *Filter) sayUnmatched(listed []dockerContainer) {
+	if f.Log == nil {
+		return
+	}
+	setting, names := "leave_out", f.LeaveOut
+	if len(f.ReportOnly) > 0 {
+		setting, names = "report_only", f.ReportOnly
+	}
+	for _, name := range names {
+		found := false
+		for _, c := range listed {
+			found = found || named([]string{name}, c.Labels)
+		}
+		if !found {
+			fmt.Fprintf(f.Log, "halyard-beacon-filter: %s names %q, and nothing on this server is called that now; names are exact\n", setting, name)
+		}
+	}
 }
 
 func container(c dockerContainer) view.Container {
@@ -282,6 +354,9 @@ func (f *Filter) events(w http.ResponseWriter, r *http.Request) {
 		var e dockerEvent
 		if err := in.Decode(&e); err != nil {
 			return // Docker closed the stream, or the caller left.
+		}
+		if f.leftOut(e.Actor.Attributes) {
+			continue
 		}
 		if seen, ok := event(e); ok {
 			bare(seen.Labels)

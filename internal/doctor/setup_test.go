@@ -43,7 +43,8 @@ func TestConfigurationAndRecords(t *testing.T) {
 	}
 	for _, want := range []string{
 		"  ok    configuration loads\n        server=\"acme-prod-1\" environment=\"prod\", saying what runs every 5m0s\n",
-		"  ok    records are kept in " + data + "\n        3 waiting (",
+		"  ok    records are kept in " + data + "\n        3 waiting to be sent (",
+		"  warn  Beacon is not sending: beacon.yaml names no Cloud\n",
 		"  ok    Beacon is running\n        it last looked at this server at " + seen + "\n",
 	} {
 		if !strings.Contains(out, want) {
@@ -149,5 +150,138 @@ func TestWhatARevisionDoesNotSay(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("the report lacks:\n%s\nin:\n%s", want, out)
 		}
+	}
+}
+
+// through returns the socket of a filter in front of the server above, told
+// to keep back what leaveOut names, or to show only what reportOnly names.
+func through(t *testing.T, leaveOut, reportOnly []string) string {
+	t.Helper()
+	handler := filter.New(dockertest.Socket(t, &dockertest.Docker{Containers: server}))
+	handler.LeaveOut, handler.ReportOnly = leaveOut, reportOnly
+	return dockertest.Socket(t, handler)
+}
+
+func TestWhatIsLeftOut(t *testing.T) {
+	const head = "server: a\nenvironment: b\n"
+	dir := t.TempDir()
+	config := filepath.Join(dir, "beacon.yaml")
+
+	for _, c := range []struct {
+		name     string
+		file     string
+		leaveOut []string
+		only     []string
+		problems int
+		want     []string
+		absent   []string
+	}{
+		{
+			name: "a project left out", file: head + "leave_out:\n  - shop_db\n  - shop/cron\n",
+			leaveOut: []string{"shop/cron", "shop_db"},
+			want: []string{
+				"        5 container(s) shown; the filter was told to leave part of this server out\n",
+				"  ok    the filter keeps back what beacon.yaml names in leave_out: shop_db, shop/cron\n" +
+					"        nothing of them reaches Beacon; a record says that something is left out, and never what\n",
+				"  ok    shop/api: shop_api:2026.03.01-1a2b3c4d5\n",
+				"\nNo problems found.\n",
+			},
+			absent: []string{"postgres", "shop_cron", "warn  leave_out", "FAIL"},
+		},
+		{
+			name: "only one project reported", file: head + "report_only:\n  - shop_db\n",
+			only: []string{"shop_db"},
+			want: []string{
+				"        1 container(s) shown; the filter was told to leave part of this server out\n",
+				"  ok    the filter shows only what beacon.yaml names in report_only: shop_db\n" +
+					"        everything else on this server is kept back, containers Compose did not start included\n",
+				"  ok    shop_db/postgres: postgres:18-alpine\n",
+				"\nNo problems found.\n",
+			},
+			absent: []string{"shop/api", "quirky_darwin", "are not followed", "warn  report_only"},
+		},
+		{
+			name: "a name that is not there, among those to report", file: head + "report_only:\n  - shop/api\n  - Shop_DB\n",
+			only: []string{"shop/api", "Shop_DB"},
+			want: []string{
+				"  warn          report_only names \"Shop_DB\", and nothing on this server is called that\n",
+				"  ok    shop/api: shop_api:2026.03.01-1a2b3c4d5\n",
+				"\nNo problems found.\n",
+			},
+			absent: []string{"postgres", "report_only names \"shop/api\""},
+		},
+		{
+			name: "nothing that is to be reported is there", file: head + "report_only:\n  - elsewhere\n",
+			only: []string{"elsewhere"},
+			want: []string{
+				"        0 container(s) shown; the filter was told to leave part of this server out\n",
+				"  warn          report_only names \"elsewhere\", and nothing on this server is called that\n",
+				"  warn  nothing that report_only names is a Compose service on this server\n",
+			},
+			absent: []string{"no Compose service is on this server", "shop"},
+		},
+		{
+			name: "a name in another letter case", file: head + "leave_out:\n  - Shop\n  - shop_db/Postgres\n  - elsewhere\n",
+			leaveOut: []string{"Shop", "shop_db/Postgres", "elsewhere"},
+			want: []string{
+				"  warn          leave_out names \"Shop\"; \"shop\" is on this server and is not left out\n" +
+					"                names are written as they are, letter case included\n",
+				"  warn          leave_out names \"shop_db/Postgres\"; \"shop_db/postgres\" is on this server and is not left out\n",
+				"\nNo problems found.\n",
+			},
+			absent: []string{"leave_out names \"elsewhere\""},
+		},
+		{
+			name: "the file was changed and the filter not started again", file: head + "leave_out:\n  - shop_db\n",
+			problems: 1,
+			want: []string{
+				"        7 container(s) on this server\n",
+				"  FAIL  beacon.yaml leaves part of this server out, and the filter shows all of it\n" +
+					"        what the file names is still followed and recorded\n" +
+					"        the filter reads beacon.yaml once, when it starts; start both containers again\n" +
+					"        from a checkout of Beacon: make restart\n",
+				"  ok    shop_db/postgres: postgres:18-alpine\n",
+				"\n1 problem(s) found.\n",
+			},
+		},
+		{
+			name: "the file leaves out something else than the filter", file: head + "leave_out:\n  - shop_db\n  - shop/cron\n",
+			leaveOut: []string{"shop_db"}, problems: 1,
+			want:   []string{"  FAIL  the filter keeps back other names than beacon.yaml has now\n"},
+			absent: []string{"the filter keeps back what beacon.yaml names"},
+		},
+		{
+			name: "the file no longer leaves anything out", file: head,
+			leaveOut: []string{"shop_db"}, problems: 1,
+			want: []string{"  FAIL  the filter keeps part of this server back, and beacon.yaml says to leave nothing out\n"},
+		},
+		{
+			name: "the two ways are not the same setting", file: head + "leave_out:\n  - shop_db\n",
+			only: []string{"shop_db"}, problems: 1,
+			want: []string{"  FAIL  the filter keeps back other names than beacon.yaml has now\n"},
+		},
+	} {
+		write(t, config, c.file)
+		out, problems := run(t, doctor.Options{ConfigPath: config, FilterSocket: through(t, c.leaveOut, c.only)})
+		if problems != c.problems {
+			t.Errorf("%s: %d problem(s), want %d", c.name, problems, c.problems)
+		}
+		for _, want := range c.want {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: the report lacks:\n%s", c.name, want)
+			}
+		}
+		for _, absent := range c.absent {
+			if strings.Contains(out, absent) {
+				t.Errorf("%s: the report has %q", c.name, absent)
+			}
+		}
+	}
+
+	// With no beacon.yaml to go by, the doctor still says that the filter
+	// keeps something back.
+	out, problems := run(t, doctor.Options{FilterSocket: through(t, []string{"shop_db"}, nil)})
+	if problems != 0 || !strings.Contains(out, "  ok    the filter keeps part of this server back, as its beacon.yaml says\n") {
+		t.Errorf("%d problem(s); the report does not say that the filter keeps something back", problems)
 	}
 }

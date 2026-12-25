@@ -35,21 +35,37 @@ func (c *Client) do(ctx context.Context, method, path string) (*http.Response, e
 	return c.http.Do(req)
 }
 
-// Containers lists every container on the server, stopped ones included.
-func (c *Client) Containers(ctx context.Context) ([]Container, error) {
+// Listing is the container list as the filter gave it at one moment.
+type Listing struct {
+	// Containers are the containers the filter shows, stopped ones included.
+	Containers []Container
+	// LeavesOut is the [Mark] of what the filter was told to keep back. It is
+	// empty when the filter shows every container on the server.
+	LeavesOut string
+}
+
+// Listing reads the container list, and whether the filter keeps part of the
+// server back.
+func (c *Client) Listing(ctx context.Context) (Listing, error) {
 	resp, err := c.do(ctx, http.MethodGet, "/containers")
 	if err != nil {
-		return nil, err
+		return Listing{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("the filter answered %d to /containers", resp.StatusCode)
+		return Listing{}, fmt.Errorf("the filter answered %d to /containers", resp.StatusCode)
 	}
-	var containers []Container
-	if err := json.NewDecoder(resp.Body).Decode(&containers); err != nil {
-		return nil, fmt.Errorf("reading the container list: %w", err)
+	seen := Listing{LeavesOut: resp.Header.Get(HeaderLeavesOut)}
+	if err := json.NewDecoder(resp.Body).Decode(&seen.Containers); err != nil {
+		return Listing{}, fmt.Errorf("reading the container list: %w", err)
 	}
-	return containers, nil
+	return seen, nil
+}
+
+// Containers lists the containers the filter shows, stopped ones included.
+func (c *Client) Containers(ctx context.Context) ([]Container, error) {
+	seen, err := c.Listing(ctx)
+	return seen.Containers, err
 }
 
 // Stream is an open event stream. Close it when done.

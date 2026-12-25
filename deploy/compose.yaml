@@ -1,10 +1,15 @@
-# Halyard Beacon on one server: two containers.
+# Halyard Beacon on one server: three containers.
 #
 #   filter   holds the Docker socket, and has no network
-#   beacon   has no Docker socket, and sees the server through the filter
+#   beacon   holds the records; it has no Docker socket and no network, and
+#            sees the server through the filter
+#   out      the way out: the one container with a network. It holds no
+#            record and no socket of Docker's, and passes a connection to the
+#            address beacon.yaml names for Cloud and to nothing else
 #
-# The server needs one file, /etc/halyard-beacon/beacon.yaml. Then, from a
-# checkout of this repository:
+# The server needs one file, /etc/halyard-beacon/beacon.yaml, and, to send,
+# the token as /etc/halyard-beacon/cloud/token. Then, from a checkout of this
+# repository:
 #
 #   make up
 #
@@ -14,9 +19,6 @@ name: halyard-beacon
 
 x-confined: &confined
   restart: unless-stopped
-  # Neither container has a network. This version of Beacon keeps its records
-  # on the server and sends nothing.
-  network_mode: none
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
@@ -30,6 +32,7 @@ x-confined: &confined
 services:
   filter:
     <<: *confined
+    network_mode: none
     build:
       context: ..
       target: filter
@@ -53,6 +56,9 @@ services:
 
   beacon:
     <<: *confined
+    # What holds the records has no network. Everything it sends goes through
+    # the way out, over a socket.
+    network_mode: none
     build:
       context: ..
       target: beacon
@@ -60,10 +66,15 @@ services:
         REVISION: ${BEACON_REVISION:-}
     image: halyard-beacon:local
     user: "65532:65532"
-    depends_on: [filter]
+    depends_on: [filter, out]
     volumes:
       - ${BEACON_CONFIG:-/etc/halyard-beacon/beacon.yaml}:/etc/halyard-beacon/beacon.yaml:ro
+      # The token, and an authority's certificate where Cloud has its own.
+      # The directory is given and not the files: a file given alone stays
+      # the old one when it is replaced, until the container starts again.
+      - ${BEACON_CLOUD:-/etc/halyard-beacon/cloud}:/etc/halyard-beacon/cloud:ro
       - socket:/run/halyard-beacon:ro
+      - out:/run/halyard-beacon-out:ro
       - data:/var/lib/halyard-beacon
     healthcheck:
       test: ["CMD", "/usr/local/bin/halyard-beacon", "health"]
@@ -71,8 +82,45 @@ services:
       timeout: 10s
       retries: 3
 
+  out:
+    <<: *confined
+    build:
+      context: ..
+      target: out
+      args:
+        REVISION: ${BEACON_REVISION:-}
+    image: halyard-beacon-out:local
+    user: "65532:65532"
+    # A network of its own. Nothing else of Beacon's is on it.
+    networks: [out]
+    environment:
+      # The ordinary proxy setting, for an install that leaves through a
+      # proxy: Compose takes it from where `make up` runs. A proxy's password
+      # is never written here; it goes in a file, proxy-password, in the
+      # directory given below.
+      HTTPS_PROXY: ${HTTPS_PROXY:-${https_proxy:-}}
+      NO_PROXY: ${NO_PROXY:-${no_proxy:-}}
+    volumes:
+      - ${BEACON_CONFIG:-/etc/halyard-beacon/beacon.yaml}:/etc/halyard-beacon/beacon.yaml:ro
+      - ${BEACON_OUT:-/etc/halyard-beacon/out}:/etc/halyard-beacon/out:ro
+      - out:/run/halyard-beacon-out
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/halyard-beacon-out", "--check"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+
+networks:
+  # The way out's. An ordinary network: what keeps the way out to one address
+  # is its program. deploy/isolated.yaml is for an install that wants the
+  # kernel to hold it too.
+  out:
+
 volumes:
-  # Where the filter listens. The two containers share it and nothing else.
+  # Where the filter listens. Filter and Beacon share it and nothing else.
   socket:
+  # Where the way out listens. Beacon and the way out share it and nothing
+  # else.
+  out:
   # Beacon's records, what it knows of the server, and its own id.
   data:

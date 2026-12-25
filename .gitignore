@@ -1,2 +1,4 @@
 /bin/
 .DS_Store
+# Settings an install keeps beside the Compose file; see docs/install.md.
+/deploy/.env
