@@ -47,9 +47,16 @@ func Run(ctx context.Context, o Options) error {
 			Server:      o.Config.Server,
 			Environment: o.Config.Environment,
 			Beacon:      o.Beacon,
+			ReportEvery: o.Config.ReportEvery,
 			State:       state,
 			NewID:       record.NewID,
 		},
+	}
+	// When the outbox is full it drops its oldest records, and says so in a
+	// record of its own, which is made here.
+	o.Outbox.Lost = func(lost outbox.Lost) any {
+		w.log("lost: %d record(s) were dropped to keep the disk from filling", lost.Records)
+		return w.tracker.Lost(lost.Records, lost.From, lost.To, time.Now())
 	}
 
 	wait, waiting := time.Second, false
@@ -137,7 +144,7 @@ func (w *watcher) follow(ctx context.Context, stream *view.Stream) error {
 // look reads the container list, says what differs from what was known, and
 // says what is running. back is true for the first look after being away.
 func (w *watcher) look(ctx context.Context, back bool) error {
-	containers, err := w.Client.Containers(ctx)
+	seen, err := w.Client.Listing(ctx)
 	if err != nil {
 		return err
 	}
@@ -148,8 +155,11 @@ func (w *watcher) look(ctx context.Context, back bool) error {
 			records = append(records, gap)
 		}
 	}
-	records = append(records, w.tracker.Reconcile(containers, now)...)
-	records = append(records, w.tracker.Running(containers, now))
+	if w.tracker.ShownAnotherPart(seen) {
+		w.log("beacon.yaml leaves out something other than before; what comes into view now is not taken for a deployment")
+	}
+	records = append(records, w.tracker.Reconcile(seen, now)...)
+	records = append(records, w.tracker.Running(seen, now))
 	w.keep(records)
 
 	w.seen = now
@@ -203,9 +213,14 @@ func (w *watcher) log(format string, args ...any) {
 func describe(r record.Record) string {
 	switch r.Kind {
 	case record.KindRunning:
+		if r.LeavesOut {
+			return fmt.Sprintf("running: %d container(s) followed; beacon.yaml leaves part of the server out", len(r.Services))
+		}
 		return fmt.Sprintf("running: %d container(s) followed", len(r.Services))
 	case record.KindGap:
 		return fmt.Sprintf("gap: not watching since %s", r.From.Format(time.RFC3339))
+	case record.KindLost:
+		return fmt.Sprintf("lost: %d record(s) dropped", r.Records)
 	}
 	line := fmt.Sprintf("%s: %s %s", r.Kind, r.Service, r.Version.Image)
 	if r.Version.Revision != "" {

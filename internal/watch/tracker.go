@@ -18,6 +18,10 @@ type State struct {
 	// that has an id of its own is filed under it, the others under their
 	// name; see Tracker.service.
 	Services map[string]*Service `json:"services"`
+	// LeavesOut is the mark the filter gave of what it keeps back, at Beacon's
+	// last look; see view.Mark. When it is another, Beacon is being shown
+	// another part of the server.
+	LeavesOut string `json:"leaves_out,omitempty"`
 }
 
 // Watching says whether Beacon looked at the server recently enough to be
@@ -56,7 +60,10 @@ type Tracker struct {
 	Environment string
 	// Beacon is this Beacon's own id.
 	Beacon string
-	State  *State
+	// ReportEvery is how often Beacon says what is running; a running record
+	// carries it.
+	ReportEvery time.Duration
+	State       *State
 	// NewID gives each record its id.
 	NewID func() string
 }
@@ -70,6 +77,7 @@ type who struct {
 
 func (t *Tracker) new(kind string, at time.Time) record.Record {
 	return record.Record{
+		V:           record.Format,
 		ID:          t.NewID(),
 		Kind:        kind,
 		Time:        at.UTC(),
@@ -156,24 +164,41 @@ func (t *Tracker) started(w who, v record.Version, at time.Time) (record.Record,
 	return r, c
 }
 
+// ShownAnotherPart reports whether the filter shows another part of the
+// server than at Beacon's last look: beacon.yaml was changed to leave out
+// more, less or something else.
+func (t *Tracker) ShownAnotherPart(seen view.Listing) bool {
+	return t.State.Services != nil && seen.LeavesOut != t.State.LeavesOut
+}
+
 // Reconcile compares the container list with what Beacon knew, and returns a
 // record for each difference, marked inferred. The first time Beacon looks at
 // a server there is nothing to compare with, and nothing is returned.
-func (t *Tracker) Reconcile(containers []view.Container, now time.Time) []record.Record {
-	first := t.State.Services == nil
+//
+// When the filter shows another part of the server than before, a container
+// Beacon does not know is no news by itself: it may have been there all
+// along, kept back. It is taken in as on a first look, unless it runs another
+// version than the one Beacon knew its service by, which is a change
+// whichever way it came into view.
+func (t *Tracker) Reconcile(seen view.Listing, now time.Time) []record.Record {
+	first, anotherPart := t.State.Services == nil, t.ShownAnotherPart(seen)
 	if first {
 		t.State.Services = map[string]*Service{}
 	}
-	var out []record.Record
+	t.State.LeavesOut = seen.LeavesOut
+	var (
+		out   []record.Record
+		quiet bool // nothing is said of the container being looked at
+	)
 	emit := func(r record.Record) {
-		if !first {
+		if !first && !quiet {
 			r.Inferred = true
 			out = append(out, r)
 		}
 	}
 
 	present := map[string]bool{}
-	for _, c := range inOrder(containers) {
+	for _, c := range inOrder(seen.Containers) {
 		service, ok := c.Service()
 		if !ok || c.State == "created" {
 			continue // not followed, or never started
@@ -183,10 +208,12 @@ func (t *Tracker) Reconcile(containers []view.Container, now time.Time) []record
 		running := c.State == "running" || c.State == "paused"
 
 		known := t.known(w)
+		quiet = false
 		switch {
 		case known == nil:
 			var r record.Record
 			r, known = t.started(w, version(c.Image, c.ImageID, c.Labels), now)
+			quiet = anotherPart && r.Before == nil
 			emit(r)
 		case running && !known.Running:
 			known.Running, known.Health, known.ExitCode, known.Since = true, "", nil, nil
@@ -285,7 +312,7 @@ func (t *Tracker) Handle(e view.Event, imageID func(container string) string) []
 }
 
 // Running returns the record that says what is on the server now.
-func (t *Tracker) Running(containers []view.Container, now time.Time) record.Record {
+func (t *Tracker) Running(seen view.Listing, now time.Time) record.Record {
 	since := map[string]*time.Time{}
 	for _, svc := range t.State.Services {
 		for id, c := range svc.Containers {
@@ -294,8 +321,10 @@ func (t *Tracker) Running(containers []view.Container, now time.Time) record.Rec
 	}
 
 	r := t.new(record.KindRunning, now)
+	r.LeavesOut = seen.LeavesOut != ""
+	r.ReportEvery = int(t.ReportEvery / time.Second)
 	r.Services = []record.Running{}
-	for _, c := range inOrder(containers) {
+	for _, c := range inOrder(seen.Containers) {
 		service, ok := c.Service()
 		if !ok || c.State == "created" {
 			continue
@@ -325,6 +354,18 @@ func (t *Tracker) Gap(now time.Time) (record.Record, bool) {
 	r := t.new(record.KindGap, now)
 	r.From = &from
 	return r, true
+}
+
+// Lost returns the record that says records were dropped before they could be
+// sent: how many, and the times of the oldest and the newest of them.
+func (t *Tracker) Lost(records int, from, to, now time.Time) record.Record {
+	r := t.new(record.KindLost, now)
+	r.Records = records
+	if !from.IsZero() {
+		from, to = from.UTC(), to.UTC()
+		r.From, r.To = &from, &to
+	}
+	return r
 }
 
 // inOrder returns the containers oldest first, so that of two containers of

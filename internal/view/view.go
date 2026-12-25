@@ -4,11 +4,47 @@
 // written here.
 package view
 
-import "strings"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"sort"
+	"strings"
+)
 
 // ServerName is sent by the filter with every answer, so that a caller can
 // tell the filter from the Docker socket itself.
 const ServerName = "halyard-beacon-filter"
+
+// HeaderLeavesOut is sent by the filter with the container list when
+// beacon.yaml tells it to keep part of the server back. Its value is the
+// setting's [Mark].
+const HeaderLeavesOut = "Halyard-Leaves-Out"
+
+// Mark stands for what beacon.yaml says to keep back: the names in leave_out,
+// or the names in report_only. It is empty when there are none, the same for
+// the same names in any order, and another for other names.
+//
+// It is made from those names and from nothing on the server. So it tells
+// Beacon that part of the server is left out, and when the setting changes,
+// while saying nothing about that part: not whether anything there runs, nor
+// when that changes.
+func Mark(leaveOut, reportOnly []string) string {
+	if len(leaveOut) == 0 && len(reportOnly) == 0 {
+		return ""
+	}
+	sum := sha256.New()
+	for _, setting := range []struct {
+		name  string
+		names []string
+	}{{"leave_out", leaveOut}, {"report_only", reportOnly}} {
+		names := append([]string(nil), setting.names...)
+		sort.Strings(names)
+		for _, name := range names {
+			sum.Write([]byte(setting.name + " " + name + "\n"))
+		}
+	}
+	return hex.EncodeToString(sum.Sum(nil))[:16]
+}
 
 // The labels that pass the filter. Compose writes the first three on every
 // container it starts. The last two are the standard OCI image labels, which

@@ -7,18 +7,21 @@ import (
 )
 
 // This file reads the small part of YAML that beacon.yaml needs: settings as
-// "key: value", grouped by indentation, with comments and quoted values.
-// Lists, values over several lines and the rest of YAML are refused with the
-// line they are on, not read wrongly.
+// "key: value", grouped by indentation, lists of plain values, comments and
+// quoted values. Values over several lines, lists of anything but plain
+// values and the rest of YAML are refused with the line they are on, not read
+// wrongly.
 //
 // It is here so that Beacon needs nothing beyond Go's standard library. If
 // beacon.yaml outgrows it, replace read with a YAML library: nothing outside
 // this file knows how the settings were read.
 
-// setting is one value, with groups joined by dots: "cloud.url".
+// setting is one value, with groups joined by dots: "cloud.url". Each entry
+// of a list is a setting of its own under the list's key, with item set.
 type setting struct {
 	key, value string
 	line       int
+	item       bool
 }
 
 var keyRe = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
@@ -32,9 +35,13 @@ func read(data []byte) ([]setting, error) {
 			indent int
 			prefix string
 		}{{0, ""}}
-		// A key that had no value, and so has to be followed by a group.
+		// A key that had no value, and so has to be followed by a group or by
+		// a list.
 		opened     string
 		openedLine int
+		// The list whose entries are being read, and how far they are indented.
+		list       string
+		listIndent int
 	)
 	for i, line := range strings.Split(string(data), "\n") {
 		n := i + 1
@@ -49,12 +56,31 @@ func read(data []byte) ([]setting, error) {
 		if text == "---" && len(settings) == 0 && opened == "" {
 			continue
 		}
-		if text == "-" || strings.HasPrefix(text, "- ") {
-			return nil, fmt.Errorf("line %d: lists are not read here", n)
-		}
 		indent := len(line) - len(text)
-
 		top := groups[len(groups)-1]
+
+		if text == "-" || strings.HasPrefix(text, "- ") {
+			switch {
+			case opened != "" && indent >= top.indent:
+				// YAML lets a list's entries stand as far in as their key, or
+				// further.
+				list, listIndent, opened = top.prefix+opened, indent, ""
+			case opened != "":
+				return nil, fmt.Errorf("line %d: %s has no value", openedLine, opened)
+			case list == "":
+				return nil, fmt.Errorf("line %d: a list entry with no setting above it", n)
+			case indent != listIndent:
+				return nil, fmt.Errorf("line %d: indented differently from the lines around it", n)
+			}
+			value, err := entry(strings.TrimSpace(text[1:]))
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", n, err)
+			}
+			settings = append(settings, setting{list, value, n, true})
+			continue
+		}
+		list = ""
+
 		if opened != "" {
 			if indent <= top.indent {
 				return nil, fmt.Errorf("line %d: %s has no value", openedLine, opened)
@@ -97,12 +123,32 @@ func read(data []byte) ([]setting, error) {
 		if err != nil {
 			return nil, fmt.Errorf("line %d: %w", n, err)
 		}
-		settings = append(settings, setting{full, value, n})
+		settings = append(settings, setting{full, value, n, false})
 	}
 	if opened != "" {
 		return nil, fmt.Errorf("line %d: %s has no value", openedLine, opened)
 	}
 	return settings, nil
+}
+
+// entry reads one entry of a list: a plain or quoted value, and nothing YAML
+// would read as more than that.
+func entry(text string) (string, error) {
+	switch {
+	case text == "" || strings.HasPrefix(text, "#"):
+		return "", fmt.Errorf("a list entry with nothing in it")
+	case text == "-" || strings.HasPrefix(text, "- "):
+		return "", fmt.Errorf("a list inside a list is not read here")
+	}
+	value, err := scalar(text)
+	if err != nil {
+		return "", err
+	}
+	quoted := text[0] == '"' || text[0] == '\''
+	if !quoted && (strings.Contains(value, ": ") || strings.HasSuffix(value, ":")) {
+		return "", fmt.Errorf("a list entry is one value here, not \"key: value\"; put it in quotes if it is plain text")
+	}
+	return value, nil
 }
 
 // scalar reads one value: plain, or in single or double quotes.
@@ -138,8 +184,10 @@ func scalar(text string) (string, error) {
 			}
 		}
 		return "", fmt.Errorf("the single quote is not closed")
+	case '[':
+		return "", fmt.Errorf("a list in brackets is not read here; write one entry on a line, each after \"- \"")
 	}
-	if strings.ContainsRune("[{|>&*!%@`", rune(text[0])) {
+	if strings.ContainsRune("{|>&*!%@`", rune(text[0])) {
 		return "", fmt.Errorf("a value starting with %q is not read here; put it in quotes if it is plain text", text[:1])
 	}
 	if comment := strings.Index(text, " #"); comment >= 0 {

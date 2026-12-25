@@ -1,0 +1,29 @@
+# Laid over compose.yaml by an install that leaves through a proxy or a
+# tunnel in a container of its own, and wants the kernel as well as the
+# program to hold the way out to it. In deploy/.env:
+#
+#   COMPOSE_FILE=deploy/compose.yaml:deploy/isolated.yaml
+#   HTTPS_PROXY=http://<that container's service name>:<port>
+#
+# The way out's network then has no route to anywhere, the server itself
+# included: the server has no address on it. The one thing the way out can
+# reach is what the install puts on that network beside it, by joining the
+# network from its own Compose file:
+#
+#   networks:
+#     halyard-beacon-out:
+#       external: true
+#
+# This needs Docker Engine 28 or later, and `make up` refuses it on an older
+# one: before 28 a network like this still reaches every port the server
+# listens on. docs/install.md has the rest.
+
+networks:
+  out:
+    # A fixed name, so that another Compose project can join it.
+    name: halyard-beacon-out
+    internal: true
+    driver_opts:
+      # Without this the server keeps an address on the network, and with it
+      # a door to itself.
+      com.docker.network.bridge.gateway_mode_ipv4: isolated

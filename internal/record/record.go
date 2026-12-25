@@ -12,6 +12,12 @@ import (
 	"time"
 )
 
+// Format is the version of the record format this Beacon writes: the fields
+// there are and what they mean. It is on every record, because a Beacon can
+// send what an older Beacon wrote and kept. It goes up when a field changes
+// its meaning or is taken away, not when one is added.
+const Format = 1
+
 // The kinds of record.
 const (
 	// KindRunning says what is on the server. It is sent at a steady interval,
@@ -33,6 +39,9 @@ const (
 	// KindGap says Beacon was not watching from one time to another. What
 	// happened in between is in no record, or in one marked inferred.
 	KindGap = "gap"
+	// KindLost says Beacon dropped records it could not send in time, to keep
+	// the server's disk from filling: how many, and from when to when.
+	KindLost = "lost"
 )
 
 // Version is what a service runs.
@@ -58,6 +67,8 @@ func (v Version) Same(other Version) bool {
 
 // Record is one thing Beacon says.
 type Record struct {
+	// V is the version of the format the record was written in; see Format.
+	V int `json:"v"`
 	// ID is the record's own, so that one sent twice is one record.
 	ID          string    `json:"id"`
 	Kind        string    `json:"kind"`
@@ -85,8 +96,21 @@ type Record struct {
 
 	// Services is what a running record lists.
 	Services []Running `json:"services,omitempty"`
-	// From is when a gap began; Time is when it ended.
-	From *time.Time `json:"from,omitempty"`
+	// LeavesOut is on the running records of a Beacon whose beacon.yaml says
+	// to leave part of the server out, or to report only part of it. It says
+	// that there is such a setting and never what it names, and it is the
+	// same whatever is on the server.
+	LeavesOut bool `json:"leaves_out,omitempty"`
+	// ReportEvery is on a running record: how many seconds this Beacon lets
+	// pass between two of them, so that a reader knows how long a silence is
+	// too long.
+	ReportEvery int `json:"report_every,omitempty"`
+	// From is when a gap began; Time is when it ended. On a lost record From
+	// and To are the times of the oldest and the newest record dropped, and
+	// Records is how many there were.
+	From    *time.Time `json:"from,omitempty"`
+	To      *time.Time `json:"to,omitempty"`
+	Records int        `json:"records,omitempty"`
 }
 
 // Running is one container in a running record.

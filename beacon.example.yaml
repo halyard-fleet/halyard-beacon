@@ -15,3 +15,39 @@ environment: prod
 # file. A service that has one keeps its history when it is renamed.
 # service.id unless set.
 # service_id_label: service.id
+
+# What on the server Beacon is not shown: whole Compose projects, or single
+# services as project/service. The names are written exactly as Compose has
+# them, with no patterns. Nothing is left out unless set.
+# leave_out:
+#   - n8n
+#   - shop/worker
+
+# Or the other way round: what alone Beacon is shown. Everything else on the
+# server is left out, containers that Compose did not start included. A file
+# has leave_out or report_only, not both.
+# report_only:
+#   - shop
+
+# Where the records go: the address of Halyard Cloud. Without it Beacon keeps
+# its records on the server and sends none. The address is https, a name and,
+# where it is not 443, a port. The token Cloud made for this server is not
+# written here: it goes in a file of its own, /etc/halyard-beacon/cloud/token.
+# cloud:
+#   address: https://cloud.example.org
+
+# The rest goes under "cloud:" too, for an install that needs it. Most do not.
+#
+# The one authority whose certificates are accepted, for a Cloud that has an
+# authority of its own. Without it, the ones Beacon's image carries are.
+#   ca_file: /etc/halyard-beacon/cloud/ca.pem
+#
+# An IP address and a port to connect to in place of looking the name up. The
+# name is then for the certificate only.
+#   connect_to: 203.0.113.7:443
+#
+# Where the token is, when it is not in the usual place.
+#   token_file: /etc/halyard-beacon/cloud/token
+
+# The containers read this file when they start: start them again after
+# changing it, and `halyard-beacon doctor` says whether the change is in force.

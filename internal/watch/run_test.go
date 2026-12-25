@@ -23,6 +23,13 @@ import (
 // at least want records, and returns everything in the outbox.
 func runUntil(t *testing.T, docker *dockertest.Docker, dir string, want int) []record.Record {
 	t.Helper()
+	return runThrough(t, filter.New(dockertest.Socket(t, docker)), dir, want)
+}
+
+// runThrough is runUntil with the filter Beacon looks through given, so that
+// a test can say what the filter keeps back.
+func runThrough(t *testing.T, through *filter.Filter, dir string, want int) []record.Record {
+	t.Helper()
 	box, err := outbox.Open(filepath.Join(dir, "outbox"))
 	if err != nil {
 		t.Fatal(err)
@@ -35,7 +42,7 @@ func runUntil(t *testing.T, docker *dockertest.Docker, dir string, want int) []r
 	go func() {
 		done <- Run(ctx, Options{
 			Config:    config.Config{Server: "acme-prod-1", Environment: "prod", ReportEvery: time.Hour},
-			Client:    view.NewClient(dockertest.Socket(t, filter.New(dockertest.Socket(t, docker)))),
+			Client:    view.NewClient(dockertest.Socket(t, through)),
 			Outbox:    box,
 			StatePath: filepath.Join(dir, "state.json"),
 			Log:       io.Discard,
@@ -134,5 +141,140 @@ func TestRunWaitsForTheFilter(t *testing.T) {
 	}
 	if got := strings.Count(log.String(), "the filter does not answer"); got != 1 {
 		t.Errorf("said %d times that the filter does not answer, want once:\n%s", got, log.String())
+	}
+}
+
+// A server with the shop's api and, beside it, an n8n that is stopped and
+// started while Beacon watches.
+func shopAndN8N() *dockertest.Docker {
+	return &dockertest.Docker{
+		Containers: `[
+		  {"Id":"a1","Names":["/shop_api"],"Image":"shop_api:1","ImageID":"sha256:1","State":"running","Status":"Up 1 hour","Created":1,
+		   "Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"api","org.opencontainers.image.revision":"c1"}},
+		  {"Id":"n1","Names":["/n8n"],"Image":"n8nio/n8n:1","ImageID":"sha256:n1","State":"running","Status":"Up 1 hour (healthy)","Created":1,
+		   "Labels":{"com.docker.compose.project":"n8n","com.docker.compose.service":"n8n"}}
+		]`,
+		Events: []string{
+			`{"Type":"container","Action":"die","Actor":{"ID":"n1","Attributes":{"exitCode":"0","image":"n8nio/n8n:1","name":"n8n","com.docker.compose.project":"n8n","com.docker.compose.service":"n8n"}},"time":4102444800,"timeNano":4102444800000000000}`,
+			`{"Type":"container","Action":"start","Actor":{"ID":"n2","Attributes":{"image":"n8nio/n8n:2","name":"n8n","com.docker.compose.project":"n8n","com.docker.compose.service":"n8n"}},"time":4102444801,"timeNano":4102444801000000000}`,
+			`{"Type":"container","Action":"die","Actor":{"ID":"a1","Attributes":{"exitCode":"0","image":"shop_api:1","name":"shop_api","com.docker.compose.project":"shop","com.docker.compose.service":"api","org.opencontainers.image.revision":"c1"}},"time":4102444802,"timeNano":4102444802000000000}`,
+		},
+	}
+}
+
+func TestWhatIsLeftOutIsInNoRecord(t *testing.T) {
+	dir := t.TempDir()
+	through := filter.New(dockertest.Socket(t, shopAndN8N()))
+	through.LeaveOut = []string{"n8n"}
+
+	// The api ending is the last thing that happens, so everything said of
+	// the n8n would be in the outbox by then.
+	records := runThrough(t, through, dir, 2)
+	if got, want := kinds(records), "running exited"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if running := records[0]; !running.LeavesOut || len(running.Services) != 1 || running.Services[0].Service != "shop/api" {
+		t.Errorf("the running record is wrong: %+v", running)
+	}
+	for _, kept := range []string{filepath.Join("outbox", "000000000001.ndjson"), "state.json"} {
+		data, err := os.ReadFile(filepath.Join(dir, kept))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "n8n") {
+			t.Errorf("what is left out is in %s:\n%s", kept, data)
+		}
+	}
+}
+
+func TestChangingWhatIsLeftOutIsNotADeployment(t *testing.T) {
+	dir := t.TempDir()
+	docker := shopAndN8N()
+	docker.Events = nil
+	through := filter.New(dockertest.Socket(t, docker))
+	through.ReportOnly = []string{"shop"}
+	if got, want := kinds(runThrough(t, through, dir, 1)), "running"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	// beacon.yaml is changed to report everything, and Beacon and the filter
+	// are started again. The n8n comes into view. It was running all along.
+	records := runThrough(t, filter.New(dockertest.Socket(t, docker)), dir, 3)
+	if got, want := kinds(records), "running gap running"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if first, last := records[0], records[2]; !first.LeavesOut || last.LeavesOut || len(first.Services) != 1 || len(last.Services) != 2 {
+		t.Errorf("the running records are wrong:\n%+v\n%+v", first, last)
+	}
+
+	// With the setting as it then is, a new project is a deployment as ever.
+	docker.Containers = strings.TrimSuffix(strings.TrimSpace(docker.Containers), "]") +
+		`,{"Id":"w1","Names":["/wiki"],"Image":"wiki:1","ImageID":"sha256:w1","State":"running","Status":"Up 1 minute","Created":2,
+		   "Labels":{"com.docker.compose.project":"wiki","com.docker.compose.service":"web"}}]`
+	records = runThrough(t, filter.New(dockertest.Socket(t, docker)), dir, 6)
+	if got, want := kinds(records[3:]), "gap deployed running"; got != want {
+		t.Fatalf("after a new project came got %q, want %q", got, want)
+	}
+	if deployed := records[4]; deployed.Service != "wiki/web" || !deployed.Inferred || deployed.Before != nil {
+		t.Errorf("the deployment is wrong: %+v", deployed)
+	}
+}
+
+// With room for very little, Beacon drops its oldest records, and says so in
+// a record that is sent like the rest.
+func TestWhatBeaconHadToDropIsSaidInARecord(t *testing.T) {
+	dir := t.TempDir()
+	box, err := outbox.OpenSized(filepath.Join(dir, "outbox"), 700, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	// What fills the outbox before Beacon runs: records from earlier.
+	for i := 0; i < 12; i++ {
+		box.Append(record.Record{V: record.Format, ID: record.NewID(), Kind: record.KindRunning, Time: time.Date(2026, 3, 1, 12, i, 0, 0, time.UTC), Server: "acme-prod-1", Environment: "prod"})
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	docker := shopAndN8N()
+	go func() {
+		done <- Run(ctx, Options{
+			Config:    config.Config{Server: "acme-prod-1", Environment: "prod", ReportEvery: time.Hour},
+			Client:    view.NewClient(dockertest.Socket(t, filter.New(dockertest.Socket(t, docker)))),
+			Outbox:    box,
+			StatePath: filepath.Join(dir, "state.json"),
+			Beacon:    "73e14b28-8e54-42ec-90a0-1afb0bacb452",
+			Log:       io.Discard,
+		})
+	}()
+
+	var lost *record.Record
+	for ctx.Err() == nil && lost == nil {
+		time.Sleep(10 * time.Millisecond)
+		names, _ := filepath.Glob(filepath.Join(dir, "outbox", "*.ndjson"))
+		for _, name := range names {
+			data, _ := os.ReadFile(name)
+			for _, text := range strings.Split(string(data), "\n") {
+				var r record.Record
+				if json.Unmarshal([]byte(text), &r) == nil && r.Kind == record.KindLost {
+					lost = &r
+				}
+			}
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if lost == nil {
+		t.Fatal("no record says that records were dropped")
+	}
+	if lost.Records == 0 || lost.From == nil || lost.To == nil || lost.To.Before(*lost.From) ||
+		lost.Server != "acme-prod-1" || lost.Beacon != "73e14b28-8e54-42ec-90a0-1afb0bacb452" || lost.V != record.Format || lost.ID == "" {
+		t.Errorf("the record is wrong: %+v", *lost)
+	}
+	if !lost.From.Equal(time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)) {
+		t.Errorf("dropped from %s, want from the oldest record there was", lost.From)
 	}
 }

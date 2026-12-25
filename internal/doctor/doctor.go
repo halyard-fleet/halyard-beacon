@@ -30,8 +30,13 @@ type Options struct {
 	// records and what it knows. Left empty, they are not checked.
 	ConfigPath string
 	DataDir    string
-	// FilterSocket is the socket the filter listens on.
+	// FilterSocket is the socket the filter listens on, and OutSocket the one
+	// the way out listens on.
 	FilterSocket string
+	OutSocket    string
+	// Interfaces lists this program's network interfaces. Beacon is meant to
+	// have none but loopback. Left nil, that is not checked.
+	Interfaces func() ([]net.Interface, error)
 	// DockerSockets are the places a Docker socket is usually found. Beacon
 	// must be able to reach none of them.
 	DockerSockets []string
@@ -59,10 +64,12 @@ func Run(ctx context.Context, out io.Writer, o Options) int {
 	r := &report{out: out}
 	fmt.Fprint(out, "Halyard Beacon doctor\n\n")
 
+	// cfg is nil when there is no beacon.yaml to go by.
+	var cfg *config.Config
 	every, idLabel := config.DefaultReportEvery, config.DefaultServiceIDLabel
 	if o.ConfigPath != "" {
-		if cfg, ok := r.config(o.ConfigPath); ok {
-			every, idLabel = cfg.ReportEvery, cfg.ServiceIDLabel
+		if loaded, ok := r.config(o.ConfigPath); ok {
+			cfg, every, idLabel = &loaded, loaded.ReportEvery, loaded.ServiceIDLabel
 		}
 	}
 	if o.DataDir != "" {
@@ -71,11 +78,17 @@ func Run(ctx context.Context, out io.Writer, o Options) int {
 	if o.ConfigPath != "" || o.DataDir != "" {
 		fmt.Fprintln(out)
 	}
+	if cfg != nil {
+		r.sending(ctx, *cfg, o)
+		fmt.Fprintln(out)
+	}
 
 	r.ownSocket(o.DockerSockets)
-	if containers, ok := r.filter(ctx, o.FilterSocket); ok {
+	r.ownNetwork(o)
+	if seen, ok := r.filter(ctx, o.FilterSocket); ok {
+		r.leftOut(cfg, seen)
 		fmt.Fprintln(out)
-		r.services(containers, idLabel)
+		r.services(seen.Containers, idLabel, cfg)
 	}
 
 	fmt.Fprintln(out)
@@ -118,10 +131,11 @@ func (r *report) data(dir string, every time.Duration) {
 		return
 	}
 	r.line("ok", 0, "records are kept in "+dir,
-		fmt.Sprintf("%d waiting (%s); this version keeps them and does not send them yet", stats.Records, size(stats.Bytes)))
+		fmt.Sprintf("%d waiting to be sent (%s)", stats.Records, size(stats.Bytes)))
 	if stats.Lost.Records > 0 {
 		r.line("warn", 0, fmt.Sprintf("%d record(s) were dropped to keep the disk from filling", stats.Lost.Records),
-			fmt.Sprintf("the oldest ones, from %s to %s", stats.Lost.From.Format(time.RFC3339), stats.Lost.To.Format(time.RFC3339)))
+			fmt.Sprintf("the oldest ones, from %s to %s", stats.Lost.From.Format(time.RFC3339), stats.Lost.To.Format(time.RFC3339)),
+			"a record that says so waits with the rest, so that whoever reads them knows of the hole")
 	}
 
 	state, err := watch.LoadState(filepath.Join(dir, "state.json"))
@@ -175,34 +189,40 @@ func (r *report) ownSocket(sockets []string) {
 }
 
 // filter checks that the filter answers, and that it is the filter.
-func (r *report) filter(ctx context.Context, socket string) ([]view.Container, bool) {
+func (r *report) filter(ctx context.Context, socket string) (view.Listing, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	client := view.NewClient(socket)
+	none := view.Listing{}
 
 	ping, err := client.Ask(ctx, http.MethodGet, "/_ping")
 	if err != nil {
 		r.line("FAIL", 0, "nothing answers at "+socket,
 			err.Error(),
 			"start halyard-beacon-filter, and give Beacon the directory its socket is in")
-		return nil, false
+		return none, false
 	}
 	if ping.Status == http.StatusOK || ping.Server != view.ServerName {
 		r.line("FAIL", 0, "what answers at "+socket+" is not the filter",
 			"it looks like the Docker socket itself, which must never be given to Beacon",
 			"point Beacon at the socket halyard-beacon-filter listens on")
-		return nil, false
+		return none, false
 	}
 
-	containers, err := client.Containers(ctx)
+	seen, err := client.Listing(ctx)
 	if err != nil {
 		r.line("FAIL", 0, "the filter does not give the container list",
 			err.Error(),
 			"check that the filter can reach the Docker socket it was started with")
-		return nil, false
+		return none, false
 	}
-	r.line("ok", 0, "the filter answers at "+socket,
-		fmt.Sprintf("%d container(s) on this server", len(containers)))
+	if seen.LeavesOut == "" {
+		r.line("ok", 0, "the filter answers at "+socket,
+			fmt.Sprintf("%d container(s) on this server", len(seen.Containers)))
+	} else {
+		r.line("ok", 0, "the filter answers at "+socket,
+			fmt.Sprintf("%d container(s) shown; the filter was told to leave part of this server out", len(seen.Containers)))
+	}
 
 	inspect, errInspect := client.Ask(ctx, http.MethodGet, probe+"/json")
 	write, errWrite := client.Ask(ctx, http.MethodPost, probe+"/stop")
@@ -211,23 +231,88 @@ func (r *report) filter(ctx context.Context, socket string) ([]view.Container, b
 		r.line("FAIL", 0, "the filter lets through more than the container list and events",
 			fmt.Sprintf("inspecting a container was answered %d, stopping one %d", inspect.Status, write.Status),
 			"use the halyard-beacon-filter this Beacon was released with")
-		return nil, false
+		return none, false
 	}
 	r.line("ok", 0, "the filter refuses the rest: inspecting a container, anything that writes")
 
 	stream, err := client.Events(ctx, 0)
 	if err != nil {
 		r.line("FAIL", 0, "the filter does not open the event stream", err.Error())
-		return nil, false
+		return none, false
 	}
 	stream.Close()
 	r.line("ok", 0, "the event stream opens")
-	return containers, true
+	return seen, true
+}
+
+// leftOut says what beacon.yaml has the filter keep back, and checks that the
+// filter which is running keeps back exactly that. The filter reads
+// beacon.yaml once, when it starts, so a file changed since then is not yet
+// in force. Whether a name matches anything is known to the filter alone;
+// what can be seen from here of a name that matches nothing is said.
+func (r *report) leftOut(cfg *config.Config, seen view.Listing) {
+	const again = "the filter reads beacon.yaml once, when it starts; start both containers again\nfrom a checkout of Beacon: make restart"
+	if cfg == nil {
+		if seen.LeavesOut != "" {
+			r.line("ok", 0, "the filter keeps part of this server back, as its beacon.yaml says")
+		}
+		return
+	}
+	switch want := view.Mark(cfg.LeaveOut, cfg.ReportOnly); {
+	case want == "" && seen.LeavesOut == "":
+		return
+	case want == "":
+		r.line("FAIL", 0, "the filter keeps part of this server back, and beacon.yaml says to leave nothing out",
+			"what is kept back is in no record", again)
+		return
+	case seen.LeavesOut == "":
+		r.line("FAIL", 0, "beacon.yaml leaves part of this server out, and the filter shows all of it",
+			"what the file names is still followed and recorded", again)
+		return
+	case want != seen.LeavesOut:
+		r.line("FAIL", 0, "the filter keeps back other names than beacon.yaml has now",
+			"what the file names now may still be followed and recorded", again)
+		return
+	}
+
+	// Every container that reached here, by its project and by its service.
+	shown := map[string]bool{}
+	for _, c := range seen.Containers {
+		if project, service := c.Labels[view.LabelComposeProject], c.Labels[view.LabelComposeService]; project != "" {
+			shown[project] = true
+			if service != "" {
+				shown[project+"/"+service] = true
+			}
+		}
+	}
+	if len(cfg.ReportOnly) > 0 {
+		r.line("ok", 0, "the filter shows only what beacon.yaml names in report_only: "+strings.Join(cfg.ReportOnly, ", "),
+			"everything else on this server is kept back, containers Compose did not start included",
+			"a record says that something is left out, and never what")
+		for _, name := range cfg.ReportOnly {
+			if !shown[name] {
+				r.line("warn", 1, fmt.Sprintf("report_only names %q, and nothing on this server is called that", name),
+					"a name is a Compose project, or one service as project/service, written as it is")
+			}
+		}
+		return
+	}
+	r.line("ok", 0, "the filter keeps back what beacon.yaml names in leave_out: "+strings.Join(cfg.LeaveOut, ", "),
+		"nothing of them reaches Beacon; a record says that something is left out, and never what",
+		"a name that matches nothing leaves nothing out: the filter's own log says so when it starts")
+	for _, name := range cfg.LeaveOut {
+		for _, other := range sorted(shown) {
+			if other != name && strings.EqualFold(other, name) {
+				r.line("warn", 1, fmt.Sprintf("leave_out names %q; %q is on this server and is not left out", name, other),
+					"names are written as they are, letter case included")
+			}
+		}
+	}
 }
 
 // services says, for each service Beacon follows, whether its version names a
 // commit, whether it has a health check, and whether it has an id of its own.
-func (r *report) services(containers []view.Container, idLabel string) {
+func (r *report) services(containers []view.Container, idLabel string, cfg *config.Config) {
 	type followed struct {
 		service string
 		view.Container
@@ -249,7 +334,11 @@ func (r *report) services(containers []view.Container, idLabel string) {
 		return services[i].Name < services[j].Name
 	})
 
-	if len(services) == 0 {
+	switch {
+	case len(services) == 0 && cfg != nil && len(cfg.ReportOnly) > 0:
+		r.line("warn", 0, "nothing that report_only names is a Compose service on this server",
+			"Beacon has nothing to report until one is, or until beacon.yaml names what is there")
+	case len(services) == 0:
 		r.line("warn", 0, "no Compose service is on this server",
 			"Beacon follows containers that Compose started as a service, and has nothing to report yet")
 	}
@@ -380,7 +469,7 @@ func unique(all []string) []string {
 	return out
 }
 
-func sorted(m map[string][]string) []string {
+func sorted[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)

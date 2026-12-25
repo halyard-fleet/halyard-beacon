@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -39,21 +40,21 @@ func main() {
 		return
 	}
 
-	// The filter takes one thing from beacon.yaml: which label a service's id
-	// is read from. It is read here and not asked of Beacon, so that Beacon
-	// cannot choose which label passes.
+	// The filter takes two things from beacon.yaml: which label a service's id
+	// is read from, and what on the server to keep back. They are read here
+	// and not asked of Beacon, so that Beacon cannot choose what passes.
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "halyard-beacon-filter:", err)
 		os.Exit(1)
 	}
-	if err := run(*docker, *listen, cfg.ServiceIDLabel); err != nil {
+	if err := run(*docker, *listen, cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "halyard-beacon-filter:", err)
 		os.Exit(1)
 	}
 }
 
-func run(docker, listen, idLabel string) error {
+func run(docker, listen string, cfg config.Config) error {
 	if err := removeStaleSocket(listen); err != nil {
 		return err
 	}
@@ -69,7 +70,9 @@ func run(docker, listen, idLabel string) error {
 	}
 
 	handler := filter.New(docker)
-	handler.IDLabel = idLabel
+	handler.IDLabel = cfg.ServiceIDLabel
+	handler.LeaveOut, handler.ReportOnly = cfg.LeaveOut, cfg.ReportOnly
+	handler.Log = os.Stderr
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -81,7 +84,13 @@ func run(docker, listen, idLabel string) error {
 		server.Close()
 	}()
 
-	fmt.Fprintf(os.Stderr, "halyard-beacon-filter: in front of %s, listening on %s, reading a service's id from the label %s\n", docker, listen, idLabel)
+	fmt.Fprintf(os.Stderr, "halyard-beacon-filter: in front of %s, listening on %s, reading a service's id from the label %s\n", docker, listen, cfg.ServiceIDLabel)
+	switch {
+	case len(cfg.ReportOnly) > 0:
+		fmt.Fprintf(os.Stderr, "halyard-beacon-filter: showing only what beacon.yaml names in report_only: %s\n", strings.Join(cfg.ReportOnly, ", "))
+	case len(cfg.LeaveOut) > 0:
+		fmt.Fprintf(os.Stderr, "halyard-beacon-filter: keeping back what beacon.yaml names in leave_out: %s\n", strings.Join(cfg.LeaveOut, ", "))
+	}
 	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
